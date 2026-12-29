@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MoE memory estimator</title>
+<style>
+  :root { --bg:#0e0f12; --panel:#17191e; --line:#2b2e36; --text:#ece9e1; --muted:#a29e93; --gold:#d4af37; --ok:#5fbf85; --bad:#e0645c; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui, sans-serif; }
+  main { max-width:1120px; margin:0 auto; padding:36px 24px; }
+  h1 { margin:0; font-size:28px; color:var(--gold); }
+  .sub { margin:6px 0 24px; color:var(--muted); }
+  .panel, .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; }
+  .inputs { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:16px; padding:20px; }
+  label { display:block; font-size:13px; color:var(--muted); }
+  input { width:100%; margin-top:6px; padding:9px 10px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; font:inherit; }
+  input:focus { outline:2px solid var(--gold); border-color:transparent; }
+  .presetrow { display:flex; align-items:center; gap:14px; margin:14px 0; }
+  button { background:transparent; color:var(--gold); border:1px solid var(--gold); border-radius:6px; padding:6px 14px; font:inherit; cursor:pointer; }
+  #source { color:var(--muted); font-size:13px; }
+  #error { color:var(--bad); min-height:22px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:16px; }
+  .card { padding:20px; }
+  .head { display:flex; justify-content:space-between; align-items:center; }
+  h2 { margin:0; font-size:18px; }
+  .badge { padding:3px 10px; border-radius:99px; border:1px solid var(--line); font-size:12px; font-weight:700; color:var(--muted); }
+  .fit .badge { color:var(--ok); border-color:var(--ok); }
+  .nofit .badge { color:var(--bad); border-color:var(--bad); }
+  .big { margin:16px 0 0; font-size:34px; font-weight:700; color:var(--gold); }
+  .caption { color:var(--muted); font-size:13px; }
+  .bar { height:10px; margin:16px 0 6px; background:var(--bg); border-radius:99px; overflow:hidden; }
+  .fill { height:100%; width:0; background:var(--gold); }
+  .nofit .fill { background:var(--bad); }
+  dl { display:grid; grid-template-columns:1fr auto; gap:4px; margin:14px 0 0; }
+  dt { color:var(--muted); }
+  dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+  .note { margin-top:24px; padding:14px 18px; border-left:3px solid var(--gold); background:var(--panel); }
+</style>
+</head>
+<body>
+<main>
+  <h1>MoE memory estimator</h1>
+  <p class="sub">Do a mixture-of-experts model's weights fit on each GPU? Non-routed parameters stay BF16; only the routed (expert) precision changes.</p>
+
+  <form class="panel inputs" id="form">
+    <label>Total parameters (billions)<input id="total" type="number" min="0" step="any" value="482.26"></label>
+    <label>Routed parameters (billions)<input id="routed" type="number" min="0" step="any" value="463.86"></label>
+    <label>GPUs<input id="gpus" type="number" min="1" step="1" value="8"></label>
+    <label>Memory per GPU (GiB)<input id="gib" type="number" min="0" step="any" value="240"></label>
+    <label>Overhead (%)<input id="overhead" type="number" min="0" step="any" value="20"></label>
+  </form>
+  <div class="presetrow">
+    <button type="button" id="reset">Load sample preset</button>
+    <span id="source"></span>
+  </div>
+  <div id="error" role="alert"></div>
+
+  <div class="cards" id="cards" aria-live="polite"></div>
+
+  <p class="note"><strong>Weights only.</strong> Excludes activations, KV/latent state and fragmentation. A FIT result does not mean the model will run. Weights are assumed to split evenly across GPUs.<br>
+  Sample preset uses MAGI-2 published total and routed parameters and its 8 GPU, about 240 GiB reference setup. The 20% overhead is a chosen safety margin, not a published figure. Any other inputs are your own values.</p>
+</main>
+<script>
+// compute-start
+const GIB = 2 ** 30;
+const PRECISIONS = { bf16: 2, fp8: 1, fp4: 0.5 };
+
+function estimate(total, routed, gpus, gpuGib, overhead) {
+  if (![total, routed, gpus, gpuGib, overhead].every(Number.isFinite)) throw new Error("Enter a number in every field.");
+  if (total <= 0) throw new Error("Total parameters must be greater than 0.");
+  if (routed < 0 || routed > total) throw new Error("Routed parameters must be between 0 and total parameters.");
+  if (gpus < 1 || !Number.isInteger(gpus)) throw new Error("GPUs must be a whole number, at least 1.");
+  if (gpuGib <= 0) throw new Error("Memory per GPU must be greater than 0.");
+  if (overhead < 0) throw new Error("Overhead cannot be negative.");
+  const results = {};
+  for (const [name, bytes] of Object.entries(PRECISIONS)) {
+    const totalGib = ((total - routed) * 2 + routed * bytes) * 1e9 / GIB;
+    const perGpu = totalGib / gpus;
+    const required = perGpu * (1 + overhead / 100);
+    results[name] = { total_gib: totalGib, per_gpu_gib: perGpu, required_gib: required, fits: required <= gpuGib };
+  }
+  return results;
+}
+// compute-end
+
+const PRESET = { total: 482.26, routed: 463.86, gpus: 8, gib: 240, overhead: 20 };
+const ids = Object.keys(PRESET);
+const $ = id => document.getElementById(id);
+const fmt = n => n.toFixed(2) + " GiB";
+
+for (const name of Object.keys(PRECISIONS)) {
+  $("cards").insertAdjacentHTML("beforeend", `
+    <section class="card" id="card-${name}">
+      <div class="head"><h2>Routed ${name.toUpperCase()}</h2><span class="badge"></span></div>
+      <div class="big"></div><div class="caption">required per GPU</div>
+      <div class="bar"><div class="fill"></div></div><div class="caption use"></div>
+      <dl><dt>Weights, all GPUs</dt><dd class="total"></dd><dt>Weights per GPU</dt><dd class="per"></dd><dt>Required per GPU</dt><dd class="req"></dd></dl>
+    </section>`);
+}
+
+function render() {
+  const value = id => $(id).value.trim() === "" ? NaN : Number($(id).value);
+  $("source").textContent = ids.every(id => value(id) === PRESET[id])
+    ? "Showing sample preset. Overhead is a chosen margin."
+    : "Showing user-entered values.";
+  let results = null;
+  $("error").textContent = "";
+  try { results = estimate(...ids.map(value)); } catch (e) { $("error").textContent = e.message; }
+
+  for (const name of Object.keys(PRECISIONS)) {
+    const card = $("card-" + name);
+    const q = s => card.querySelector(s);
+    const r = results && results[name];
+    card.className = "card" + (r ? (r.fits ? " fit" : " nofit") : "");
+    const share = r ? r.required_gib / value("gib") * 100 : 0;
+    q(".badge").textContent = r ? (r.fits ? "FIT" : "NO FIT") : "--";
+    q(".big").textContent = r ? fmt(r.required_gib) : "--";
+    q(".fill").style.width = Math.min(share, 100) + "%";
+    q(".use").textContent = r ? share.toFixed(1) + "% of GPU memory" : "--";
+    q(".total").textContent = r ? fmt(r.total_gib) : "--";
+    q(".per").textContent = r ? fmt(r.per_gpu_gib) : "--";
+    q(".req").textContent = r ? fmt(r.required_gib) : "--";
+  }
+}
+
+$("form").addEventListener("input", render);
+$("form").addEventListener("submit", e => e.preventDefault());
+$("reset").addEventListener("click", () => { ids.forEach(id => $(id).value = PRESET[id]); render(); });
+const params = new URLSearchParams(location.search);
+for (const id of ids) if (params.has(id)) $(id).value = params.get(id);
+render();
+</script>
+</body>
+</html>
